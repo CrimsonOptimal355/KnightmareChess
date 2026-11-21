@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <atomic>
 
+long long g_nodes = 0;
+bool g_usePruning = true;
+bool g_rootWindow = true;
+
 std::atomic<long long> nodesSearched(0);
 
 std::vector<Move> getAllLegalMoves(bool forWhite) {
@@ -278,7 +282,12 @@ int quiescence(int alpha, int beta, bool whiteTurnNow, int qDepth = 4) {
 }
 
 int minimax(int depth, bool whiteTurnNow, int alpha, int beta) {
+  ++g_nodes;
   nodesSearched.fetch_add(1, std::memory_order_relaxed);
+  if (!g_usePruning) {
+    alpha = INT_MIN;
+    beta = INT_MAX;
+  }
   if (depth == 0)
     return quiescence(alpha, beta, whiteTurnNow);
   // return evaluateBoard();
@@ -309,7 +318,7 @@ int minimax(int depth, bool whiteTurnNow, int alpha, int beta) {
 
       alpha = std::max(alpha, best);
 
-      if (alpha >= beta)
+      if (g_usePruning && alpha >= beta)
         break; // prune
     }
 
@@ -328,7 +337,7 @@ int minimax(int depth, bool whiteTurnNow, int alpha, int beta) {
 
       beta = std::min(beta, best);
 
-      if (alpha >= beta)
+      if (g_usePruning && alpha >= beta)
         break; // prune
     }
     return best;
@@ -337,6 +346,7 @@ int minimax(int depth, bool whiteTurnNow, int alpha, int beta) {
 
 Move getMinimaxMove(bool forWhite, int depth) {
   nodesSearched.store(0, std::memory_order_relaxed);
+  g_nodes = 0;
   std::vector<Move> moves = getAllLegalMoves(forWhite);
   if (moves.empty())
     return Move{-1, -1, -1, -1, '.', '.', false};
@@ -350,7 +360,14 @@ Move getMinimaxMove(bool forWhite, int depth) {
   for (auto &m : moves) {
     makeMove(m);
     bool givesCheck = isKingInCheck(!forWhite);
-    int score = minimax(depth - 1, !forWhite, INT_MIN, INT_MAX);
+    int alpha = INT_MIN, beta = INT_MAX;
+    if (g_rootWindow) {
+      if (!forWhite && bestScore != INT_MIN)
+        alpha = bestScore - 1; // black maximizes
+      if (forWhite && bestScore != INT_MAX)
+        beta = bestScore + 1; // white minimizes
+    }
+    int score = minimax(depth - 1, !forWhite, alpha, beta);
     undoMove(m);
 
     bool better = forWhite ? (score < bestScore) : (score > bestScore);

@@ -7,6 +7,7 @@
 #include <SFML/Graphics.hpp>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <iostream>
@@ -32,7 +33,130 @@ void loadSound(sf::SoundBuffer &Buffer, const std::string &path) {
   }
 }
 
-int main() {
+struct Pos {
+  const char *name;
+  bool whiteToMove;
+  const char *rows[8];
+};
+
+static const Pos BENCH_POSITIONS[] = {
+    {"opening",
+     true,
+     {"rnbqkbnr", "pppppppp", "........", "........", "........", "........",
+      "PPPPPPPP", "RNBQKBNR"}},
+    {"italian",
+     true,
+     {"r.bqk.nr", "pppp.ppp", "..n.....", "..b.p...", "..B.P...", ".....N..",
+      "PPPP.PPP", "RNBQK..R"}},
+    {"middlegame",
+     true,
+     {"r..q.rk.", "pp.b.ppp", "..n.pn..", "...p....", "..PP....", "..N..N..",
+      "PP..BPPP", "R.BQ.RK."}},
+    {"late_mid",
+     true,
+     {"...r..k.", "pp...pp.", ".......p", "....p...", "....P...", "........",
+      "PP...PPP", "...R.RK."}},
+    {"endgame",
+     true,
+     {"..r...k.", ".....pp.", ".......p", "........", "........", "........",
+      ".....PPP", "R.....K."}},
+};
+
+static void loadPosition(const Pos &p) {
+  for (int r = 0; r < 8; r++)
+    for (int c = 0; c < 8; c++)
+      board[r][c] = p.rows[r][c];
+  enPassantAvailable = false;
+  // castling off so results don't depend on it
+  aiWhiteKingMoved = aiBlackKingMoved = true;
+  aiWhiteLeftRookMoved = aiWhiteRightRookMoved = true;
+  aiBlackLeftRookMoved = aiBlackRightRookMoved = true;
+}
+
+struct Run {
+  long long mainNodes, totalNodes, ms;
+};
+
+static Run timedSearch(const Pos &p, int depth, bool pruning) {
+  loadPosition(p);
+  g_usePruning = pruning;
+  auto t0 = std::chrono::steady_clock::now();
+  getMinimaxMove(p.whiteToMove, depth);
+  auto t1 = std::chrono::steady_clock::now();
+  g_usePruning = true;
+  return {
+      g_nodes, nodesSearched.load(),
+      (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0)
+          .count()};
+}
+
+static void runBenchmark() {
+  std::cout << "position,depth,ab_total,plain_total,reduction_pct,ab_main,"
+               "plain_main,ab_ms,plain_ms\n";
+  for (const Pos &p : BENCH_POSITIONS)
+    for (int d :
+         {2, 3}) { // try adding 4 later if plain finishes in reasonable time
+      Run ab = timedSearch(p, d, true);
+      Run pl = timedSearch(p, d, false);
+      double red = 100.0 * (1.0 - (double)ab.totalNodes / pl.totalNodes);
+      std::cout << p.name << "," << d << "," << ab.totalNodes << ","
+                << pl.totalNodes << "," << red << "," << ab.mainNodes << ","
+                << pl.mainNodes << "," << ab.ms << "," << pl.ms << "\n"
+                << std::flush;
+    }
+}
+static void runDepth5() {
+  std::cout << "position,depth,ms,nodes\n";
+  for (const Pos &p : BENCH_POSITIONS) {
+    Run r = timedSearch(p, 5, true);
+    std::cout << p.name << ",5," << r.ms << "," << r.totalNodes << "\n"
+              << std::flush;
+  }
+}
+
+static void runRootCompare() {
+  std::cout << "position,side,old_ms,new_ms,old_nodes,new_nodes,node_reduction_"
+               "pct,same_move\n";
+  for (const Pos &p : BENCH_POSITIONS)
+    for (bool white : {true, false}) {
+      Move mv[2];
+      long long ms[2], nodes[2];
+      for (int i = 0; i < 2; i++) {
+        loadPosition(p);
+        g_rootWindow = (i == 1); // i=0: old behavior, i=1: new
+        auto t0 = std::chrono::steady_clock::now();
+        mv[i] = getMinimaxMove(white, 5);
+        auto t1 = std::chrono::steady_clock::now();
+        ms[i] = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0)
+                    .count();
+        nodes[i] = nodesSearched.load();
+      }
+      g_rootWindow = true;
+      bool same = mv[0].startRow == mv[1].startRow &&
+                  mv[0].startCol == mv[1].startCol &&
+                  mv[0].endRow == mv[1].endRow && mv[0].endCol == mv[1].endCol;
+      std::cout << p.name << "," << (white ? "w" : "b") << "," << ms[0] << ","
+                << ms[1] << "," << nodes[0] << "," << nodes[1] << ","
+                << 100.0 * (1.0 - (double)nodes[1] / nodes[0]) << ","
+                << (same ? 1 : 0) << "\n"
+                << std::flush;
+    }
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && std::string(argv[1]) == "--bench") {
+    runBenchmark();
+    return 0;
+  }
+  if (argc > 1 && std::string(argv[1]) == "--bench5") {
+    runDepth5();
+    return 0;
+  }
+
+  if (argc > 1 && std::string(argv[1]) == "--benchroot") {
+    runRootCompare();
+    return 0;
+  }
   srand(time(0));
 
   const float windowHeight = 1800.f;
@@ -341,7 +465,12 @@ int main() {
                         titleBounds2.position.y + titleBounds2.size.y / 2.f});
   depthTitle.setPosition({windowWidth / 2.f, buttonY - 80.f});
 
+  sf::Clock frameClock;
+  float worstFrameMs = 0.f;
   while (window.isOpen()) {
+    float frameMs = frameClock.restart().asMicroseconds() / 1000.f;
+    if (aiThinking)
+      worstFrameMs = std::max(worstFrameMs, frameMs);
     // EVENTS
     while (auto event = window.pollEvent()) {
       if (event->is<sf::Event::Closed>()) {
@@ -849,6 +978,9 @@ int main() {
 
         lastSearchNodes = nodesSearched.load();
         float elapsed = aiTimer.getElapsedTime().asSeconds();
+        std::cout << "[AI] depth=" << searchDepth << " pieces=" << pieceCount
+                  << " nodes=" << lastSearchNodes
+                  << " time_ms=" << (int)(elapsed * 1000) << std::endl;
         if (elapsed > 0.01f) {
           displayedNPS = static_cast<long long>(lastSearchNodes / elapsed);
         }
@@ -866,6 +998,9 @@ int main() {
       std::lock_guard<std::mutex> lock(aiMoveMutex);
       if (aiChosenMove.startRow != -1) {
         makeMove(aiChosenMove);
+        std::cout << "[UI] worst frame during search: " << worstFrameMs << " ms"
+                  << std::endl;
+        worstFrameMs = 0.f;
         // castling
         if (aiChosenMove.capturedPiece == 'R') {
           if (aiChosenMove.endRow == 7 && aiChosenMove.endCol == 0)
