@@ -2,6 +2,7 @@
 #include "Board.hpp"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 
 long long g_nodes = 0;
 bool g_usePruning = true;
@@ -253,7 +254,9 @@ int quiescence(int alpha, int beta, bool whiteTurnNow, int qDepth = 4) {
   });
 
   for (auto &m : moves) {
-    if (m.capturedPiece == '.')
+    bool isPromotion = (m.movedPiece == 'P' && m.endRow == 0) ||
+                       (m.movedPiece == 'p' && m.endRow == 7);
+    if (m.capturedPiece == '.' && !isPromotion)
       continue;
 
     // skip if capture not useful
